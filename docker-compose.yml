@@ -1,0 +1,139 @@
+name: site_agent
+
+services:
+  # 1. Ollama sur GPU NVIDIA. Le pull est relancé tant qu'il échoue (réseau instable),
+  #    et le service n'est "healthy" que lorsque le modèle est réellement présent.
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    environment:
+      - OLLAMA_KEEP_ALIVE=30m
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - agent_net
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve &
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        until ollama pull ${MODEL_NAME:-qwen2.5-coder:7b}; do
+          echo "Pull interrompu, nouvelle tentative dans 5s..."
+          sleep 5
+        done
+        wait
+    healthcheck:
+      test:
+        ["CMD-SHELL", "ollama list | grep -q '${MODEL_NAME:-qwen2.5-coder:7b}'"]
+      interval: 10s
+      timeout: 5s
+      retries: 720
+      start_period: 30s
+
+  # 2. Streams d'événements + liste des décisions humaines
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - agent_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # 3. Backend : agents + pilotage de Docker (le socket donne un accès root à l'hôte : usage local uniquement)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - agent_data:/data # skills, métriques, dossiers de build temporaires
+      - nginx_sites:/data/nginx # routes nginx écrites par le backend, lues par l'edge
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - REDIS_URL=redis://redis:6379/0
+      - "API_KEY=${API_KEY:?API_KEY is missing, set it in the .env file}"
+      - MODEL_NAME=${MODEL_NAME:-qwen2.5-coder:7b}
+      - NUM_CTX=${NUM_CTX:-16384}
+      - NUM_PREDICT=${NUM_PREDICT:-6000}
+      - BASE_DOMAIN=${BASE_DOMAIN:-localhost}
+      - EDGE_PORT=${EDGE_PORT:-8080}
+      - SANDBOX_NETWORK=site_agent_sandbox
+      - SITES_NETWORK=site_agent_sites
+      - ALLOWED_ORIGINS=http://localhost:3000
+    depends_on:
+      ollama:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      edge:
+        condition: service_started
+    networks:
+      - agent_net
+      - sandbox_net # pour sonder les candidats, et joindre l'edge (sites déployés vérifiés via nginx)
+      # volontairement PAS sites_net : un site généré ne doit pas pouvoir joindre le backend
+
+  # 4. nginx edge : seul point d'entrée des sites générés (aperçus et sites définitifs)
+  edge:
+    image: nginx:alpine
+    restart: unless-stopped
+    labels:
+      - "site-agent.role=edge"
+    ports:
+      - "127.0.0.1:${EDGE_PORT:-8080}:80"
+    volumes:
+      - ./edge/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx_sites:/etc/nginx/sites.d:ro
+    networks:
+      - sites_net
+      - sandbox_net
+
+  # 5. Interface. L'URL de l'API est figée au build.
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - backend
+    networks:
+      - agent_net
+
+volumes:
+  ollama_models:
+  redis_data:
+  agent_data:
+  nginx_sites:
+
+networks:
+  agent_net:
+    driver: bridge
+  # Réseau INTERNE : les candidats en test n'ont aucun accès à internet ni à l'hôte.
+  sandbox_net:
+    name: site_agent_sandbox
+    internal: true
+  sites_net:
+    name: site_agent_sites
